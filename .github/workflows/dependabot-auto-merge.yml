@@ -13,12 +13,30 @@ jobs:
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
-        uses: dependabot/fetch-metadata@v3
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Enable auto-merge on non-major updates
-        if: steps.metadata.outputs.update-type != 'version-update:semver-major'
+      # Only patch/minor bumps of dev dependencies, and patch bumps of
+      # transitive (indirect) dependencies, merge unattended. GitHub Actions
+      # updates and anything touching a runtime or peer dependency get a human
+      # review: an action bump changes code that runs with this repository's
+      # tokens, including the npm publish job. The condition is an allow-list,
+      # so an update whose type cannot be classified (empty output) does not
+      # qualify. For a grouped PR, dependency-type is direct:production if any
+      # member is, and update-type is the highest bump, so one runtime or
+      # major entry opts the whole group out.
+      #
+      # --auto only waits for CI when main has required status checks. Until
+      # a ruleset requires the `test` check, this merges as soon as it runs.
+      - name: Enable auto-merge on safe dependency updates
+        if: >-
+          steps.metadata.outputs.package-ecosystem != 'github_actions' &&
+          ((steps.metadata.outputs.dependency-type == 'direct:development' &&
+            (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+             steps.metadata.outputs.update-type == 'version-update:semver-minor')) ||
+           (steps.metadata.outputs.dependency-type == 'indirect' &&
+            steps.metadata.outputs.update-type == 'version-update:semver-patch'))
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

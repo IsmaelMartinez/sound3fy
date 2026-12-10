@@ -4,31 +4,85 @@ on:
   release:
     types: [published]
 
+# No job gets more than read access unless it asks for it below.
+permissions:
+  contents: read
+
 jobs:
+  # Installs dependencies, tests, builds and packs. This is the only job that
+  # runs dependency code, and it has no id-token permission and no `npm`
+  # environment, so nothing it runs can request the npm publishing identity.
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # Same floor as ci.yml: jsdom needs node ^22.22.2
+          node-version: '22.22.2'
+          package-manager-cache: false  # never use caching in release builds
+
+      - run: npm ci --ignore-scripts
+
+      - run: npm test
+
+      - run: npm run build
+
+      - name: Pack tarball
+        run: |
+          mkdir -p package-tarball
+          npm pack --ignore-scripts --pack-destination package-tarball
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-tarball
+          path: package-tarball/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  # Publishes the exact tarball the build job produced. It checks out no code
+  # and installs nothing: Node 24 bundles an npm new enough for Trusted
+  # Publishing (11.5.1 or later), so there is no `npm install -g npm` here.
   publish:
+    needs: build
     runs-on: ubuntu-latest
     environment: npm  # Must match npm Trusted Publishing config
     permissions:
-      contents: read
       id-token: write  # Required for npm Trusted Publishing (OIDC)
     steps:
-      - uses: actions/checkout@v7
-      
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
-      
-      - name: Upgrade npm for Trusted Publishing
-        run: npm install -g npm@latest  # npm 11.5.1+ required for OIDC
-      
-      - run: npm ci
-      
-      - run: npm test
-      
-      - run: npm run build
-      
+          package-manager-cache: false
+
+      - name: Check npm supports Trusted Publishing
+        run: |
+          version="$(npm --version)"
+          echo "npm $version"
+          lowest="$(printf '%s\n' 11.5.1 "$version" | sort -V | head -n 1)"
+          if [ "$lowest" != "11.5.1" ]; then
+            echo "npm 11.5.1 or later is required for Trusted Publishing" >&2
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarball
+          path: package-tarball
+
       # Uses npm Trusted Publishing - no NPM_TOKEN needed
       # Requires linking GitHub repo to npm package first
-      - run: npm publish --provenance --access public
-
+      - name: Publish
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tarballs=(package-tarball/*.tgz)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "expected exactly one tarball, found ${#tarballs[@]}" >&2
+            exit 1
+          fi
+          npm publish "${tarballs[0]}" --provenance --access public
